@@ -31,6 +31,16 @@ import { optimizeBaseFileForStorage } from './src/cadastrosBase/cadastrosBaseOpt
 import { GoogleDriveConnectionPanel } from './components/GoogleDriveConnectionPanel';
 import { googleAppsScriptClient, googleWorkspaceService, isGoogleAppsScriptConfigured } from './src/googleWorkspace';
 
+const DEFAULT_COMPANIES: any[] = [
+    {
+        id: 'drogaria-cidade',
+        name: 'Drogaria Cidade',
+        cnpj: '',
+        phone: '',
+        areas: stabilizeCompanyAreas('Drogaria Cidade', [])
+    }
+];
+
 
 const mergeAccessMatrixWithDefaults = (incoming: Partial<Record<AccessLevelId, Record<string, boolean>>>) => {
     const merged: Record<AccessLevelId, Record<string, boolean>> = {} as any;
@@ -2881,7 +2891,9 @@ const LoginScreen = ({
                 triggerFormError('E-mail já cadastrado.');
                 return;
             }
-            const registration: User = { email, password, name, phone, role: 'USER', approved: false, rejected: false, company_id: selectedCompanyForRegistration || null };
+            const availableCompanies = (companies && companies.length > 0) ? companies : DEFAULT_COMPANIES;
+            const companyIdToSave = selectedCompanyForRegistration || (availableCompanies.length === 1 ? availableCompanies[0].id : null);
+            const registration: User = { email, password, name, phone, role: 'USER', approved: false, rejected: false, company_id: companyIdToSave };
             try {
                 if (isGoogleAppsScriptConfigured()) {
                     await googleAppsScriptClient.register(registration as unknown as Record<string, unknown>);
@@ -3050,13 +3062,13 @@ const LoginScreen = ({
                                         Empresa que Trabalha
                                     </label>
                                     <select
-                                        value={selectedCompanyForRegistration}
+                                        value={selectedCompanyForRegistration || (((companies && companies.length > 0) ? companies : DEFAULT_COMPANIES).length === 1 ? ((companies && companies.length > 0) ? companies : DEFAULT_COMPANIES)[0].id : '')}
                                         onChange={(e) => setSelectedCompanyForRegistration(e.target.value)}
-                                        className="w-full bg-gray-50 border-2 border-gray-200 rounded-xl p-3.5 text-gray-900 focus:bg-white focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all duration-300 outline-none shadow-sm hover:border-gray-300 hover:shadow-md cursor-pointer"
+                                        className="w-full bg-gray-50 border-2 border-gray-200 rounded-xl p-3.5 text-gray-900 focus:bg-white focus:ring-2 focus:ring-purple-500 focus:border-purple-500 transition-all duration-300 outline-none shadow-sm hover:border-gray-300 hover:shadow-md cursor-pointer font-bold"
                                         required={isRegistering}
                                     >
                                         <option value="">-- Selecione a Empresa --</option>
-                                        {companies.map((company: any) => (
+                                        {((companies && companies.length > 0) ? companies : DEFAULT_COMPANIES).map((company: any) => (
                                             <option key={company.id} value={company.id}>{company.name}</option>
                                         ))}
                                     </select>
@@ -3274,7 +3286,7 @@ const App: React.FC = () => {
     });
 
     // Companies State
-    const [companies, setCompanies] = useState<any[]>([]);
+    const [companies, setCompanies] = useState<any[]>(() => DEFAULT_COMPANIES);
 
     // App Logic State
     const [checklists, setChecklists] = useState<ChecklistDefinition[]>(BASE_CHECKLISTS);
@@ -4502,8 +4514,23 @@ const App: React.FC = () => {
                 setIsLoadingData(true);
 
                 if (isGoogleAppsScriptConfigured() && !googleAppsScriptClient.isAuthenticated()) {
-                    await CacheService.clear();
                     localStorage.removeItem('APP_USERS');
+                    try {
+                        const cachedCompanies = await CacheService.get<any[]>(CACHE_KEY_COMPANIES);
+                        if (cachedCompanies && cachedCompanies.length > 0) {
+                            applyCompanies(cachedCompanies);
+                        } else {
+                            const publicCompanies = await googleAppsScriptClient.fetchPublicCompanies();
+                            if (publicCompanies && publicCompanies.length > 0) {
+                                applyCompanies(publicCompanies);
+                                void CacheService.set(CACHE_KEY_COMPANIES, publicCompanies);
+                            } else {
+                                applyCompanies(DEFAULT_COMPANIES);
+                            }
+                        }
+                    } catch {
+                        applyCompanies(DEFAULT_COMPANIES);
+                    }
                     return;
                 }
 
@@ -5949,6 +5976,31 @@ const App: React.FC = () => {
         }
     };
 
+    const handleUpdateUserProfileFields = async (patch: Partial<User>) => {
+        if (!currentUser) return;
+        setCurrentUser(prev => prev ? { ...prev, ...patch } : prev);
+        setUsers(prevUsers => prevUsers.map(u => u.email === currentUser.email ? { ...u, ...patch } : u));
+        await SupabaseService.updateUser(currentUser.email, patch as any);
+        await invalidateUsersCache();
+        if (currentUser?.email) {
+            SupabaseService.insertAppEventLog({
+                company_id: patch.company_id ?? currentUser.company_id ?? null,
+                branch: patch.filial ?? currentUser.filial ?? null,
+                area: patch.area ?? currentUser.area ?? null,
+                user_email: currentUser.email,
+                user_name: currentUser.name,
+                app: 'configuracoes',
+                event_type: 'user_updated',
+                entity_type: 'user',
+                entity_id: currentUser.email,
+                status: 'success',
+                success: true,
+                source: 'web',
+                event_meta: patch
+            }).catch(() => { });
+        }
+    };
+
     const handleUpdateUserProfile = async (field: keyof User, value: string | null) => {
         if (!currentUser) return;
         // Custom handling for phone in profile to limit 11 digits
@@ -5956,21 +6008,23 @@ const App: React.FC = () => {
             const val = (value || '').replace(/\D/g, '');
             if (val.length <= 11) {
                 setProfilePhoneError(''); // clear error on type
+                setCurrentUser(prev => prev ? { ...prev, phone: val } : prev);
                 setUsers(prevUsers => prevUsers.map(u => u.email === currentUser.email ? { ...u, phone: val } : u));
                 // Update in Supabase
                 await SupabaseService.updateUser(currentUser.email, { phone: val });
                 await invalidateUsersCache();
             }
         } else {
+            setCurrentUser(prev => prev ? { ...prev, [field]: value } : prev);
             setUsers(prevUsers => prevUsers.map(u => u.email === currentUser.email ? { ...u, [field]: value } : u));
             // Update in Supabase
             await SupabaseService.updateUser(currentUser.email, { [field]: value } as any);
             await invalidateUsersCache();
             if (currentUser?.email && ['company_id', 'area', 'filial', 'role'].includes(field)) {
                 SupabaseService.insertAppEventLog({
-                    company_id: currentUser.company_id || null,
-                    branch: currentUser.filial || null,
-                    area: currentUser.area || null,
+                    company_id: field === 'company_id' ? (value || null) : (currentUser.company_id || null),
+                    branch: field === 'filial' ? (value || null) : (currentUser.filial || null),
+                    area: field === 'area' ? (value || null) : (currentUser.area || null),
                     user_email: currentUser.email,
                     user_name: currentUser.name,
                     app: 'configuracoes',
@@ -8352,10 +8406,12 @@ const App: React.FC = () => {
 
 
     const branchSelectionGroups = useMemo(() => {
+        const effectiveList = (companies && companies.length > 0) ? companies : DEFAULT_COMPANIES;
         const company = (currentUser?.company_id
-            ? (scopedCompanies.find((c: any) => c.id === currentUser.company_id) || companies.find((c: any) => c.id === currentUser.company_id))
-            : null) || scopedCompanies[0] || companies[0];
-        if (!company?.areas) return [] as Array<{ area: string; options: { branch: string; area: string }[] }>;
+            ? (effectiveList.find((c: any) => c.id === currentUser.company_id || c.name === currentUser.company_id))
+            : null) || effectiveList[0];
+        const companyAreas = stabilizeCompanyAreas(company?.name, company?.areas);
+        if (!companyAreas || companyAreas.length === 0) return [] as Array<{ area: string; options: { branch: string; area: string }[] }>;
 
         const sortBranchAscending = (a: string, b: string) => {
             const numA = Number((a.match(/\d+/)?.[0] || ''));
@@ -8368,7 +8424,7 @@ const App: React.FC = () => {
             return normalizeBranchLabel(a).localeCompare(normalizeBranchLabel(b), 'pt-BR');
         };
 
-        const grouped = (company.areas || [])
+        const grouped = companyAreas
             .map((area: any) => {
                 const areaName = String(area?.name || 'Sem Área').trim() || 'Sem Área';
                 const options = Array.from(
@@ -8390,7 +8446,7 @@ const App: React.FC = () => {
             });
 
         return grouped;
-    }, [scopedCompanies, companies, currentUser?.company_id]);
+    }, [companies, currentUser?.company_id]);
 
     const branchSelectionOptions = useMemo(
         () => branchSelectionGroups.flatMap(group => group.options),
@@ -12209,19 +12265,10 @@ const App: React.FC = () => {
 
                                     <div className="space-y-12">
                                         {/* Company View for Standard Users (Read Only) */}
-                                        {currentUser.role !== 'MASTER' && currentUser.company_id && (() => {
-                                            const userCompany = companies.find(c => c.id === currentUser.company_id);
-                                            if (!userCompany) return (
-                                                <div className="bg-red-50/50 backdrop-blur-sm border border-red-100 rounded-[32px] p-8 flex items-center gap-5">
-                                                    <div className="p-3 bg-red-100 text-red-600 rounded-2xl">
-                                                        <AlertTriangle size={32} />
-                                                    </div>
-                                                    <div>
-                                                        <p className="text-lg font-black text-red-900 uppercase tracking-tight">Vínculo não encontrado</p>
-                                                        <p className="text-sm font-bold text-red-700/70">Os dados da empresa vinculada à sua conta não foram localizados no sistema.</p>
-                                                    </div>
-                                                </div>
-                                            );
+                                        {currentUser.role !== 'MASTER' && (() => {
+                                            const effectiveList = (companies && companies.length > 0) ? companies : DEFAULT_COMPANIES;
+                                            const userCompany = effectiveList.find(c => c.id === currentUser.company_id || c.name === currentUser.company_id) || effectiveList[0];
+                                            if (!userCompany) return null;
 
                                             return (
                                                 <div className="space-y-10 animate-fade-in">
@@ -12849,56 +12896,65 @@ const App: React.FC = () => {
                                                 <label className="block text-sm font-bold text-gray-700 uppercase tracking-wide mb-2">
                                                     Empresa <span className="text-red-500">*</span>
                                                 </label>
-                                                <select
-                                                    value={currentUser.company_id || ''}
-                                                    onChange={(e) => {
-                                                        handleUpdateUserProfile('company_id', e.target.value);
-                                                        // Reset area and filial when company changes
-                                                        handleUpdateUserProfile('area', null);
-                                                        handleUpdateUserProfile('filial', null);
-                                                    }}
-                                                    className={`w-full bg-white border border-gray-300 rounded-lg p-3 text-gray-900 focus:ring-2 ${currentTheme.ring} outline-none shadow-inner-light`}
-                                                >
-                                                    <option value="">-- Selecione a Empresa --</option>
-                                                    {companies.map((company: any) => (
-                                                        <option key={company.id} value={company.id}>{company.name}</option>
-                                                    ))}
-                                                </select>
+                                                {(() => {
+                                                    const effectiveList = (companies && companies.length > 0) ? companies : DEFAULT_COMPANIES;
+                                                    const currentComp = effectiveList.find((c: any) => c.id === currentUser.company_id || c.name === currentUser.company_id) || effectiveList[0];
+                                                    return (
+                                                        <select
+                                                            value={currentUser.company_id || currentComp?.id || ''}
+                                                            onChange={(e) => {
+                                                                const newCompanyId = e.target.value;
+                                                                handleUpdateUserProfileFields({
+                                                                    company_id: newCompanyId || null,
+                                                                    area: null,
+                                                                    filial: null
+                                                                });
+                                                            }}
+                                                            className={`w-full bg-white border border-gray-300 rounded-lg p-3 text-gray-900 font-bold focus:ring-2 ${currentTheme.ring} outline-none shadow-inner-light`}
+                                                        >
+                                                            <option value="">-- Selecione a Empresa --</option>
+                                                            {effectiveList.map((company: any) => (
+                                                                <option key={company.id} value={company.id}>{company.name}</option>
+                                                            ))}
+                                                        </select>
+                                                    );
+                                                })()}
                                             </div>
                                             <div>
                                                 <label className="block text-sm font-bold text-gray-700 uppercase tracking-wide mb-2">Filial</label>
-                                                <select
-                                                    value={currentUser.filial || ''}
-                                                    onChange={(e) => {
-                                                        const selectedFilial = e.target.value;
-                                                        handleUpdateUserProfile('filial', selectedFilial);
+                                                {(() => {
+                                                    const effectiveList = (companies && companies.length > 0) ? companies : DEFAULT_COMPANIES;
+                                                    const currentComp = effectiveList.find((c: any) => c.id === currentUser.company_id || c.name === currentUser.company_id) || effectiveList[0];
+                                                    const companyAreas = stabilizeCompanyAreas(currentComp?.name, currentComp?.areas);
+                                                    const allBranches = Array.from(new Set(companyAreas.flatMap((area: any) => area.branches || []))).sort((a, b) => {
+                                                        const numA = Number((a.match(/\d+/)?.[0] || ''));
+                                                        const numB = Number((b.match(/\d+/)?.[0] || ''));
+                                                        if (numA && numB) return numA - numB;
+                                                        return a.localeCompare(b, 'pt-BR');
+                                                    });
 
-                                                        // Auto-populate area based on selected filial
-                                                        const selectedCompany = companies.find((c: any) => c.id === currentUser.company_id);
-                                                        if (selectedCompany && selectedCompany.areas) {
-                                                            const areaForFilial = selectedCompany.areas.find((area: any) =>
-                                                                area.branches && area.branches.includes(selectedFilial)
-                                                            );
-                                                            if (areaForFilial) {
-                                                                handleUpdateUserProfile('area', areaForFilial.name);
-                                                            }
-                                                        }
-                                                    }}
-                                                    disabled={!currentUser.company_id}
-                                                    className={`w-full bg-white border border-gray-300 rounded-lg p-3 text-gray-900 focus:ring-2 ${currentTheme.ring} outline-none shadow-inner-light ${!currentUser.company_id ? 'bg-gray-100 cursor-not-allowed' : ''}`}
-                                                >
-                                                    <option value="">-- Selecione uma Filial --</option>
-                                                    {(() => {
-                                                        const selectedCompany = companies.find((c: any) => c.id === currentUser.company_id);
-                                                        if (selectedCompany && selectedCompany.areas) {
-                                                            const allBranches = selectedCompany.areas.flatMap((area: any) => area.branches || []);
-                                                            return allBranches.map((branch: string, idx: number) => (
+                                                    return (
+                                                        <select
+                                                            value={currentUser.filial || ''}
+                                                            onChange={(e) => {
+                                                                const selectedFilial = e.target.value;
+                                                                const resolvedArea = resolveBranchArea(selectedFilial, companyAreas);
+                                                                const compId = currentUser.company_id || currentComp?.id || null;
+                                                                handleUpdateUserProfileFields({
+                                                                    company_id: compId,
+                                                                    filial: selectedFilial || null,
+                                                                    area: resolvedArea || null
+                                                                });
+                                                            }}
+                                                            className={`w-full bg-white border border-gray-300 rounded-lg p-3 text-gray-900 font-bold focus:ring-2 ${currentTheme.ring} outline-none shadow-inner-light`}
+                                                        >
+                                                            <option value="">-- Selecione uma Filial --</option>
+                                                            {allBranches.map((branch: string, idx: number) => (
                                                                 <option key={idx} value={branch}>{branch}</option>
-                                                            ));
-                                                        }
-                                                        return null;
-                                                    })()}
-                                                </select>
+                                                            ))}
+                                                        </select>
+                                                    );
+                                                })()}
                                             </div>
                                             <div>
                                                 <label className="block text-sm font-bold text-gray-700 uppercase tracking-wide mb-2">Área</label>
@@ -12908,7 +12964,7 @@ const App: React.FC = () => {
                                                     readOnly
                                                     disabled
                                                     placeholder="Preenchida automaticamente"
-                                                    className="w-full bg-gray-100 border border-gray-300 rounded-lg p-3 text-gray-700 cursor-not-allowed shadow-inner-light"
+                                                    className="w-full bg-gray-100 border border-gray-300 rounded-lg p-3 text-gray-700 cursor-not-allowed shadow-inner-light font-bold"
                                                 />
                                             </div>
                                         </div>

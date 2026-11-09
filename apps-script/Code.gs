@@ -45,6 +45,7 @@ function doPost(event) {
     const action = String(body.action || '');
     if (action === 'login') return json_({ ok: true, data: login_(body.payload || {}) });
     if (action === 'register') return json_({ ok: true, data: register_(body.payload || {}) });
+    if (action === 'public_companies') return json_({ ok: true, data: listPublicCompanies_() });
 
     const context = requireSession_(body.sessionToken);
     if (action === 'logout') {
@@ -166,6 +167,20 @@ function register_(payload) {
   } finally {
     lock.releaseLock();
   }
+}
+
+function listPublicCompanies_() {
+  const records = listRecords_(CF_TABLES.companies);
+  if (!records || records.length === 0) {
+    return [{ id: 'drogaria-cidade', name: 'Drogaria Cidade', cnpj: '', phone: '', areas: [] }];
+  }
+  return records.map(record => ({
+    id: String(record.value && record.value.id || record.id || ''),
+    name: String(record.value && record.value.name || 'Empresa'),
+    cnpj: String(record.value && record.value.cnpj || ''),
+    phone: String(record.value && record.value.phone || ''),
+    areas: Array.isArray(record.value && record.value.areas) ? record.value.areas : []
+  }));
 }
 
 function executeQuery_(query, user) {
@@ -294,8 +309,7 @@ function canRead_(table, row, user) {
     return normalizeEmail_(row.email) === normalizeEmail_(user.email) ||
       ((role === 'ADMINISTRATIVO' || hasAccess_(user, 'userManagement') || hasAccess_(user, 'userApproval')) && sameCompany_(row, user));
   }
-  if (table === 'companies') return !user.company_id || String(row.id || '') === String(user.company_id || '');
-  if (['access_matrix', 'configs', 'checklist_definitions'].indexOf(table) >= 0) return true;
+  if (['companies', 'access_matrix', 'configs', 'checklist_definitions'].indexOf(table) >= 0) return true;
   if (table === 'global_base_files') return !row.company_id || sameCompany_(row, user);
   if (row.company_id && !sameCompany_(row, user)) return false;
   if (role === 'ADMINISTRATIVO') return !row.company_id || sameCompany_(row, user);
@@ -321,7 +335,7 @@ function assertWrite_(table, current, next, patch, user, operation) {
     const canManage = (role === 'ADMINISTRATIVO' || hasAccess_(user, 'userManagement')) && sameCompany_(candidate, user);
     const canApprove = (role === 'ADMINISTRATIVO' || hasAccess_(user, 'userApproval')) && sameCompany_(candidate, user);
     if (!isSelf && !canManage && !canApprove) throw apiError_('FORBIDDEN', 'Usuario sem permissao.');
-    const selfFields = new Set(['name', 'phone', 'photo', 'preferred_theme', 'password', 'area', 'filial', 'updated_at']);
+    const selfFields = new Set(['name', 'phone', 'photo', 'preferred_theme', 'password', 'area', 'filial', 'company_id', 'updated_at']);
     const approvalFields = new Set(['approved', 'rejected', 'updated_at']);
     Object.keys(patch || {}).forEach(key => {
       if (isSelf && selfFields.has(key)) return;

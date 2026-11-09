@@ -150,6 +150,20 @@ class GoogleAppsScriptClient {
         await this.request('register', { user }, false);
     }
 
+    async fetchPublicCompanies(): Promise<Array<{ id: string; name: string; cnpj?: string; phone?: string; areas?: any[] }>> {
+        try {
+            const data = await this.request<Array<{ id: string; name: string; cnpj?: string; phone?: string; areas?: any[] }>>(
+                'public_companies',
+                {},
+                false
+            );
+            return Array.isArray(data) ? data : [];
+        } catch (error) {
+            console.warn('[GoogleAppsScriptClient] Falha ao buscar empresas públicas:', error);
+            return [];
+        }
+    }
+
     async logout(): Promise<void> {
         try { await this.request('logout', {}, true); } catch { /* local logout still succeeds */ }
         this.clearSession();
