@@ -229,12 +229,31 @@ class GoogleAppsScriptClient {
         // Executa através da fila de concorrência controlada para nunca afogar o Google Apps Script
         return this.queue.run(async () => {
             let lastError: unknown = null;
-            const isWrite = action === 'query' && payload && typeof payload === 'object' && (payload as any).operation && (payload as any).operation !== 'select';
-            const maxAttempts = isWrite ? 4 : 2;
+            const queryObj = action === 'query' && payload && typeof payload === 'object'
+                ? (payload as { query?: { operation?: string } }).query
+                : undefined;
+            const isWrite = action === 'login' ||
+                action === 'register' ||
+                action === 'logout' ||
+                action === 'optimize_sheets' ||
+                Boolean(queryObj?.operation && queryObj.operation !== 'select');
+            const timeoutMs = isWrite ? 45_000 : 28_000;
+            const maxAttempts = 3;
 
             for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                let didTimeout = false;
                 const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-                const timeoutId = controller ? setTimeout(() => controller.abort(), isWrite ? 40_000 : 18_000) : null;
+                const timeoutId = controller
+                    ? setTimeout(() => {
+                        didTimeout = true;
+                        controller.abort(
+                            Object.assign(
+                                new Error('O servidor do Google demorou para responder (planilha ocupada ou reconectando). Tente novamente em instantes.'),
+                                { code: 'APPS_SCRIPT_TIMEOUT' }
+                            )
+                        );
+                    }, timeoutMs)
+                    : null;
 
                 try {
                     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -292,7 +311,17 @@ class GoogleAppsScriptClient {
                         throw Object.assign(new Error(message), { code });
                     }
                     return envelope.data as T;
-                } catch (err: any) {
+                } catch (rawErr: any) {
+                    const isAbort = didTimeout ||
+                        rawErr?.name === 'AbortError' ||
+                        rawErr?.code === 'APPS_SCRIPT_TIMEOUT' ||
+                        String(rawErr?.message || '').toLowerCase().includes('aborted');
+                    const err: any = isAbort
+                        ? Object.assign(
+                            new Error('O servidor do Google demorou para responder (planilha ocupada ou reconectando). Tente novamente em instantes.'),
+                            { code: 'APPS_SCRIPT_TIMEOUT' }
+                        )
+                        : rawErr;
                     lastError = err;
                     if (err?.code === 'AUTH_REQUIRED' || err?.code === 'SESSION_EXPIRED' || err?.code === 'INVALID_CREDENTIALS') {
                         throw err;

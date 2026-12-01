@@ -191,6 +191,27 @@ function executeQuery_(query, user) {
   const lock = operation === 'select' ? null : LockService.getScriptLock();
   if (lock) lock.waitLock(30000);
   try {
+    if (operation === 'insert' && table === 'app_event_logs') {
+      const nowFast = nowIso_();
+      const fastPayloads = (Array.isArray(query.payload) ? query.payload : [query.payload]).filter(Boolean);
+      const fastKeyFields = CF_KEYS[table];
+      const fastAppend = [];
+      const fastAffected = [];
+      fastPayloads.forEach(raw => {
+        const row = clone_(raw);
+        if (!row.id) row.id = Utilities.getUuid();
+        if (!row.created_at) row.created_at = nowFast;
+        if (!row.updated_at) row.updated_at = nowFast;
+        assertWrite_(table, null, row, raw, user, operation);
+        fastAppend.push(newRecord_(row, fastKeyFields));
+        fastAffected.push(sanitizeRow_(table, row));
+      });
+      applyChanges_(sheetName, fastAppend, [], []);
+      return query.shouldReturnRows
+        ? shapeRows_(fastAffected, query)
+        : { data: null, error: null, count: query.countMode ? fastAffected.length : null };
+    }
+
     const stored = listRecords_(sheetName);
     const visible = stored.filter(record => canRead_(table, record.value, user));
     if (operation === 'select') {
@@ -388,9 +409,28 @@ function passwordHash_(password, salt) {
 function createSession_(user) {
   const token = randomToken_() + randomToken_();
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + CF_SESSION_HOURS * 3600000).toISOString();
+  const nowMs = now.getTime();
+  const expiresAt = new Date(nowMs + CF_SESSION_HOURS * 3600000).toISOString();
   const value = { token_hash: digest_(token), user_email: user.email, created_at: now.toISOString(), expires_at: expiresAt };
-  appendRecords_(CF_SESSION_SHEET, [newRecord_(value, ['token_hash'])]);
+  const newRec = newRecord_(value, ['token_hash']);
+  const sheet = ensureSheet_(CF_SESSION_SHEET);
+  const lastRow = sheet.getLastRow();
+  const existing = listRecords_(CF_SESSION_SHEET);
+  const active = existing.filter(item => {
+    const exp = Date.parse(item.value && item.value.expires_at || '');
+    return isFinite(exp) && exp > nowMs;
+  });
+  if (lastRow > active.length + 25) {
+    const compactRows = active.concat([newRec]).reduce((acc, rec) => acc.concat(serializeRows_(rec)), []);
+    sheet.getRange(2, 1, lastRow - 1, 5).clearContent();
+    if (compactRows.length > 0) {
+      sheet.getRange(2, 1, compactRows.length, 5).setValues(compactRows);
+    }
+    _cachedRecords_ = {};
+  } else {
+    appendRecord_(sheet, newRec);
+    _cachedRecords_ = {};
+  }
   return { token: token, user: user, expiresAt: expiresAt };
 }
 
